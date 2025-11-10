@@ -1,0 +1,105 @@
+# ========================
+# Go Language
+# ========================
+/bin/
+/build/
+
+*.exe
+*.out
+*.so
+*.a
+*.o
+*.dll
+*.dylib
+*.pyc
+*.pyo
+*.pyd
+*.pyi
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+.DS_Store
+*.suo
+*.sln.docstates
+*.vssscc
+*.vssscc
+*.vcxproj.user
+*.vspscc
+*.vssscc
+*.scc
+*.sln.DotSettings
+*.sln.DotSettings.user
+*.sln.DotSettings.Ignore
+*.sln.DotSettings.Ignore.user
+*.sln.DotSettings.Ignore.user.xml
+*.sln.DotSettings.Ignore.user.xml.backup
+*.sln.DotSettings.Ignore.user.xml.backup.1
+*.sln.DotSettings.Ignore.user.xml.backup.2
+*.sln.DotSettings.Ignore.user.xml.backup.3
+*.sln.DotSettings.Ignore.user.xml.backup.4
+*.sln.DotSettings.Ignore.user.xml.backup.5
+*.sln.DotSettings.Ignore.user.xml.backup.6
+*.sln.DotSettings.Ignore.user.xml.backup.7
+*.sln.DotSettings.Ignore.user.xml.backup.8
+*.sln.DotSettings.Ignore.user.xml.backup.9
+*.sln.DotSettings.Ignore.user.xml.backup.10
+
+# Logs and Temp Files
+/logs/
+*.log
+*.tmp
+*.temp
+*.tmp.*
+*.temp.*
+
+# Configuration Files (Do not commit sensitive data)
+/config/config.yaml
+.env
+.env.local
+.env.development
+.env.production
+.env.test
+
+# Build Artifacts
+/dist/
+/out/
+/tmp/
+
+# Database
+/data/
+/migrations/
+/sqlite.db
+*.sqlite
+*.db
+
+# Docker
+.dockerignore
+docker-compose.override.yml
+docker-compose.dev.yml
+
+# Deployment
+/deploy/*.sh
+/deploy/*.json
+/deploy/*.yml
+
+# SQL Schema Files (optional: if you want to track sqlc output)
+sqlc.out
+sqlc.yaml
+
+# Test Coverage
+coverage.out
+coverage.html
+
+# CI/CD
+/.github/
+/.gitlab-ci.yml
+/.circleci/
+/.travis.yml
+
+# OS Generated
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
