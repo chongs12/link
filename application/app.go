@@ -28,13 +28,13 @@ import (
 
 // Application 是整个短链接服务的核心应用结构体，聚合所有组件
 type Application struct {
-	e                  *echo.Echo           // Web 服务器实例
-	db                 *sql.DB              // 数据库连接
-	redisClient        *cache.RedisCache    // Redis 缓存客户端
-	urlService         *service.URLService  // URL 业务逻辑层
-	urlHandler         *api.URLHandler      // HTTP 请求处理器
-	cfg                *config.Config       // 应用配置
-	shortCodeGenerator *shortcode.ShortCode // 短码生成器
+	e                  *echo.Echo
+	db                 *sql.DB
+	redisClient        *cache.RedisCache
+	urlService         *service.URLService
+	urlHandler         *api.URLHandler
+	cfg                *config.Config
+	shortCodeGenerator service.ShortCodeGenerator // ✅ 改为接口类型！
 	logger             *zap.Logger
 	metrics            *metrics.Metrics
 }
@@ -66,8 +66,20 @@ func (a *Application) Init(filePath string) error {
 	}
 	a.redisClient = redisClient
 
-	// 4. 初始化短码生成器和业务服务
-	a.shortCodeGenerator = shortcode.NewShortCode(cfg.ShortCode.Length)
+	var shortCodeGen service.ShortCodeGenerator
+
+	if a.cfg.ShortCode.Type == "snowflake" {
+		shortCodeGen = shortcode.NewSnowflakeShortCode(a.cfg.ShortCode.MachineID)
+	} else {
+		shortCodeGen = shortcode.NewShortCode(a.cfg.ShortCode.Length)
+	}
+	if a.cfg.ShortCode.Type == "snowflake" {
+		a.logger.Info("使用 Snowflake 短码生成器", zap.Int64("machine_id", a.cfg.ShortCode.MachineID))
+	} else {
+		a.logger.Info("使用随机短码生成器", zap.Int("length", a.cfg.ShortCode.Length))
+	}
+
+	a.shortCodeGenerator = shortCodeGen
 	a.urlService = service.NewURLService(db, a.shortCodeGenerator, cfg.App.DefaultDuration, redisClient, cfg.App.BaseURL)
 
 	// 5. 初始化 HTTP 处理器

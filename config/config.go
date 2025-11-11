@@ -13,7 +13,7 @@ type Config struct {
 	Redis     RedisConfig     `mapstructure:"redis"`
 	Server    ServerConfig    `mapstructure:"server"`
 	App       AppConfig       `mapstructure:"app"`
-	ShortCode ShortCodeConfig `mapstructure:"shortcode"`
+	ShortCode ShortCodeConfig `mapstructure:"short_code"`
 	Logger    LogConfig       `mapstructure:"logger"`
 	Email     EmailConfig     `mapstructure:"email"`
 	JWT       JWTConfig       `mapstructure:"jwt"`
@@ -102,5 +102,7 @@ type AppConfig struct {
 }
 
 type ShortCodeConfig struct {
-	Length int `mapstructure:"length"`
+	Type      string `mapstructure:"type"`       // "random" 或 "snowflake"
+	Length    int    `mapstructure:"length"`     // 随机模式下的长度
+	MachineID int64  `mapstructure:"machine_id"` // Snowflake 模式下的机器 ID
 }
