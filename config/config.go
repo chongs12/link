@@ -76,6 +76,7 @@ type RedisConfig struct {
 	DB                int           `mapstructure:"db"`
 	UrlDuration       time.Duration `mapstructure:"url_duration"`
 	EmailCodeDuration time.Duration `mapstructure:"email_code_duration"`
+	Pool_Size         int           `mapstructure:"pool_size"`
 }
 
 type EmailConfig struct {

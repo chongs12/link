@@ -19,6 +19,7 @@ func NewRedisCache(cfg config.RedisConfig) (*RedisCache, error) {
 		Addr:     cfg.Address,
 		Password: cfg.Password,
 		DB:       cfg.DB,
+		PoolSize: cfg.Pool_Size, // 👈 应用配置
 	})
 	if err := client.Ping(context.Background()).Err(); err != nil {
 		return nil, err
@@ -26,20 +27,32 @@ func NewRedisCache(cfg config.RedisConfig) (*RedisCache, error) {
 	return &RedisCache{
 		client: client,
 	}, nil
-
 }
 
+// 在 cache/redis.go 的 SetURL 中
 func (c *RedisCache) SetURL(ctx context.Context, url repo.Url) error {
 	data, err := json.Marshal(url)
 	if err != nil {
 		return err
-
 	}
-	if err := c.client.Set(ctx, url.ShortCode, data, time.Until(url.ExpiredAt)).Err(); err != nil {
+
+	// ⭐ 关键：缓存 TTL 不等于业务过期时间！
+	// 设置一个较长的缓存时间（比如 24 小时），但应用层会校验 ExpiredAt
+	cacheTTL := 24 * time.Hour
+
+	// 如果业务过期时间比 24h 还短，就用业务时间
+	if time.Until(url.ExpiredAt) < cacheTTL {
+		cacheTTL = time.Until(url.ExpiredAt)
+	}
+
+	if cacheTTL <= 0 {
+		cacheTTL = 5 * time.Minute // 至少缓存 5 分钟（防瞬时过期）
+	}
+
+	if err := c.client.Set(ctx, url.ShortCode, data, cacheTTL).Err(); err != nil {
 		return err
 	}
 	return nil
-
 }
 
 func (c *RedisCache) GetURL(ctx context.Context, shortCode string) (*repo.Url, error) {
@@ -60,4 +73,8 @@ func (c *RedisCache) GetURL(ctx context.Context, shortCode string) (*repo.Url, e
 
 func (c *RedisCache) Close() error {
 	return c.client.Close()
+}
+
+func (c *RedisCache) DeleteURL(ctx context.Context, shortCode string) error {
+	return c.client.Del(ctx, shortCode).Err()
 }

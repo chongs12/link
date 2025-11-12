@@ -12,6 +12,7 @@ import (
 
 	// 可选：用于判断唯一键冲突（PostgreSQL 示例）
 	"github.com/lib/pq"
+	"go.uber.org/zap"
 )
 
 type ShortCodeGenerator interface {
@@ -21,6 +22,7 @@ type ShortCodeGenerator interface {
 type Cacher interface {
 	SetURL(ctx context.Context, url repo.Url) error
 	GetURL(ctx context.Context, shortCode string) (*repo.Url, error)
+	DeleteURL(ctx context.Context, shortCode string) error
 }
 
 type URLService struct {
@@ -29,6 +31,7 @@ type URLService struct {
 	defaultDuration    time.Duration
 	cache              Cacher
 	baseURL            string
+	logger             *zap.Logger
 }
 
 func NewURLService(
@@ -44,6 +47,7 @@ func NewURLService(
 		defaultDuration:    defaultDuration,
 		cache:              cache,
 		baseURL:            baseURL,
+		logger:             zap.L(),
 	}
 }
 
@@ -93,8 +97,10 @@ func (s *URLService) CreateURL(ctx context.Context, req model.CreateURLRequest) 
 
 	// 写入缓存
 	if err := s.cache.SetURL(ctx, url); err != nil {
-		// 缓存失败不影响主流程，可记录日志（此处为简化仍返回错误）
-		return nil, fmt.Errorf("failed to cache URL: %w", err)
+		// 仅记录日志，不中断流程
+		s.logger.Warn("缓存写入失败（已降级）",
+			zap.String("short_code", shortCode),
+			zap.Error(err))
 	}
 
 	return &model.CreateURLResponse{
@@ -104,30 +110,51 @@ func (s *URLService) CreateURL(ctx context.Context, req model.CreateURLRequest) 
 }
 
 func (s *URLService) GetURL(ctx context.Context, shortCode string) (string, error) {
-	// 先查缓存
+	// 1️⃣ 先查缓存
 	url, err := s.cache.GetURL(ctx, shortCode)
 	if err != nil {
 		return "", err
 	}
+
+	// 缓存命中
 	if url != nil {
+		s.logger.Info("✅ 缓存命中", zap.String("code", shortCode))
+
+		// 如果是“空值占位符”，说明短码不存在
+		if url.OriginalUrl == "" {
+			return "", errors.New("short code not found")
+		}
+		// 检查是否已过期（应用层校验）
+		if url.ExpiredAt.Before(time.Now()) {
+			// 过期了，删缓存，当作未命中
+			_ = s.cache.DeleteURL(ctx, shortCode) // 我们稍后加这个方法
+			return "", errors.New("short code expired")
+		}
 		return url.OriginalUrl, nil
 	}
 
-	// 缓存未命中，查数据库
+	// 2️⃣ 缓存未命中 → 查数据库
 	url2, err := s.querier.GetURLByShortCode(ctx, shortCode)
 	if err != nil {
+		s.logger.Info("🔍 缓存未命中", zap.String("code", shortCode))
+		if errors.Is(err, sql.ErrNoRows) {
+			// ⭐ 关键：缓存“空结果”，防止穿透
+			placeholder := repo.Url{
+				ShortCode:   shortCode,
+				OriginalUrl: "",                              // 标记为空
+				ExpiredAt:   time.Now().Add(2 * time.Minute), // 只缓存 2 分钟
+			}
+			_ = s.cache.SetURL(ctx, placeholder) // 忽略错误，降级
+			return "", errors.New("short code not found")
+		}
 		return "", err
 	}
 
-	// 回种缓存
-	if err := s.cache.SetURL(ctx, url2); err != nil {
-		// 同样，可降级处理（这里仍报错）
-		return "", fmt.Errorf("failed to cache URL after DB read: %w", err)
-	}
+	// 3️⃣ 数据库查到 → 回种缓存
+	_ = s.cache.SetURL(ctx, url2) // 降级处理
 
 	return url2.OriginalUrl, nil
 }
-
 func (s *URLService) DeleteURL(ctx context.Context) error {
 	return s.querier.DeleteURLExpired(ctx)
 }
