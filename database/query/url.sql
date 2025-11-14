@@ -14,3 +14,8 @@ AND expired_at > CURRENT_TIMESTAMP;
 -- name: DeleteURLExpired :exec
 DELETE FROM urls
 WHERE expired_at <= CURRENT_TIMESTAMP;
+
+-- name: ListAllActiveShortCodes :many
+SELECT short_code
+FROM urls
+WHERE expired_at > CURRENT_TIMESTAMP;

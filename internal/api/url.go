@@ -82,6 +82,7 @@ func (h *URLHandler) CreateURL(c echo.Context) error {
 }
 
 func (h *URLHandler) Redirect(c echo.Context) error {
+
 	start := time.Now()
 	shortCode := c.Param("code")
 

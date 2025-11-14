@@ -13,6 +13,7 @@ type Querier interface {
 	DeleteURLExpired(ctx context.Context) error
 	GetURLByShortCode(ctx context.Context, shortCode string) (Url, error)
 	IsShortCodeAvailable(ctx context.Context, shortCode string) (bool, error)
+	ListAllActiveShortCodes(ctx context.Context) ([]string, error)
 }
 
 var _ Querier = (*Queries)(nil)

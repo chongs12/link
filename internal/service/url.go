@@ -10,6 +10,8 @@ import (
 	"shortlink/internal/repo"
 	"time"
 
+	"github.com/bits-and-blooms/bloom/v3"
+
 	// 可选：用于判断唯一键冲突（PostgreSQL 示例）
 	"github.com/lib/pq"
 	"go.uber.org/zap"
@@ -32,6 +34,7 @@ type URLService struct {
 	cache              Cacher
 	baseURL            string
 	logger             *zap.Logger
+	bloomFilter        *bloom.BloomFilter
 }
 
 func NewURLService(
@@ -40,6 +43,7 @@ func NewURLService(
 	defaultDuration time.Duration,
 	cache Cacher,
 	baseURL string,
+	bloomFilter *bloom.BloomFilter,
 ) *URLService {
 	return &URLService{
 		querier:            repo.New(db),
@@ -48,6 +52,7 @@ func NewURLService(
 		cache:              cache,
 		baseURL:            baseURL,
 		logger:             zap.L(),
+		bloomFilter:        bloomFilter,
 	}
 }
 
@@ -95,6 +100,9 @@ func (s *URLService) CreateURL(ctx context.Context, req model.CreateURLRequest) 
 		return nil, err
 	}
 
+	// 👇 关键：成功创建后，加入布隆过滤器
+	s.bloomFilter.AddString(shortCode) // ✅ 线程安全！
+
 	// 写入缓存
 	if err := s.cache.SetURL(ctx, url); err != nil {
 		// 仅记录日志，不中断流程
@@ -110,6 +118,21 @@ func (s *URLService) CreateURL(ctx context.Context, req model.CreateURLRequest) 
 }
 
 func (s *URLService) GetURL(ctx context.Context, shortCode string) (string, error) {
+	// 👇 第一层：布隆过滤器快速判断
+
+	s.logger.Info("📥 收到短码查询", zap.String("short_code", shortCode))
+
+	exists := s.bloomFilter.TestString(shortCode)
+	s.logger.Info("🔍 布隆过滤器检查结果",
+		zap.String("short_code", shortCode),
+		zap.Bool("may_exist", exists))
+
+	if !exists {
+		return "", errors.New("short code not found")
+	}
+
+	s.logger.Info("✅ 布隆过滤器放行，继续查缓存/DB", zap.String("short_code", shortCode))
+
 	// 1️⃣ 先查缓存
 	url, err := s.cache.GetURL(ctx, shortCode)
 	if err != nil {

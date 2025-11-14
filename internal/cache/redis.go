@@ -78,3 +78,8 @@ func (c *RedisCache) Close() error {
 func (c *RedisCache) DeleteURL(ctx context.Context, shortCode string) error {
 	return c.client.Del(ctx, shortCode).Err()
 }
+
+// cache/redis.go
+func (c *RedisCache) Client() *redis.Client {
+	return c.client
+}

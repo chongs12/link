@@ -82,3 +82,32 @@ func (q *Queries) IsShortCodeAvailable(ctx context.Context, shortCode string) (b
 	err := row.Scan(&is_available)
 	return is_available, err
 }
+
+const listAllActiveShortCodes = `-- name: ListAllActiveShortCodes :many
+SELECT short_code
+FROM urls
+WHERE expired_at > CURRENT_TIMESTAMP
+`
+
+func (q *Queries) ListAllActiveShortCodes(ctx context.Context) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listAllActiveShortCodes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var short_code string
+		if err := rows.Scan(&short_code); err != nil {
+			return nil, err
+		}
+		items = append(items, short_code)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}

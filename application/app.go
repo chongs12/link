@@ -12,6 +12,8 @@ import (
 	"shortlink/internal/api"
 	"shortlink/internal/cache"
 	"shortlink/internal/metrics"
+	"shortlink/internal/middlewares"
+	"shortlink/internal/repo"
 	"shortlink/internal/service"
 	"shortlink/pkg/logger"
 	"shortlink/pkg/shortcode"
@@ -20,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bits-and-blooms/bloom/v3"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -79,8 +82,22 @@ func (a *Application) Init(filePath string) error {
 		a.logger.Info("使用随机短码生成器", zap.Int("length", a.cfg.ShortCode.Length))
 	}
 
+	bloomFilter := bloom.NewWithEstimates(100_000_000, 0.001)
+
+	// 👇 从数据库加载现有有效短码
+	activeCodes, err := repo.New(a.db).ListAllActiveShortCodes(context.Background())
+	if err != nil {
+		return fmt.Errorf("加载活跃短码失败: %w", err)
+	}
+
+	a.logger.Info("正在初始化布隆过滤器...", zap.Int("count", len(activeCodes)))
+	for _, code := range activeCodes {
+		bloomFilter.AddString(code)
+	}
+	a.logger.Info("布隆过滤器初始化完成", zap.Int("loaded", len(activeCodes)))
+
 	a.shortCodeGenerator = shortCodeGen
-	a.urlService = service.NewURLService(db, a.shortCodeGenerator, cfg.App.DefaultDuration, redisClient, cfg.App.BaseURL)
+	a.urlService = service.NewURLService(db, a.shortCodeGenerator, cfg.App.DefaultDuration, redisClient, cfg.App.BaseURL, bloomFilter)
 
 	// 5. 初始化 HTTP 处理器
 	a.metrics = metrics.NewMetrics()
@@ -92,6 +109,21 @@ func (a *Application) Init(filePath string) error {
 	e.Server.WriteTimeout = cfg.Server.WriteTimeout
 	e.Server.ReadTimeout = cfg.Server.ReadTimeout
 	e.Use(middleware.RequestID())
+	// 全局限流中间件（每 IP 60 秒 100 次）
+	rateLimiter := middlewares.NewRateLimiter(
+		a.redisClient.Client(), // 注意：你需要暴露 re dis.Client()
+		100,
+		60,
+		a.logger,
+	)
+	// 新增一个更严格的中间件（例如：每 IP 1 小时最多 50 次创建）
+	strictRateLimiter := middlewares.NewRateLimiter(
+		a.redisClient.Client(),
+		50,
+		3600, // 1小时
+		a.logger,
+	)
+	e.Use(rateLimiter.Middleware())
 
 	// 注册中间件
 	e.Use(middleware.RequestLoggerWithConfig(middleware.RequestLoggerConfig{
@@ -145,8 +177,8 @@ func (a *Application) Init(filePath string) error {
 	e.Use(middleware.CORS())    // 支持跨域请求
 
 	// 注册路由
-	e.POST("/api/url", a.urlHandler.CreateURL) // 创建短链接
-	e.GET("/:code", a.urlHandler.Redirect)     // 短链接跳转
+	e.POST("/api/url", a.urlHandler.CreateURL, strictRateLimiter.Middleware()) // 创建短链接
+	e.GET("/:code", a.urlHandler.Redirect)                                     // 短链接跳转
 	a.e = e
 	a.e.GET("/metrics", echo.WrapHandler(promhttp.Handler()))
 
