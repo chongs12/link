@@ -8,12 +8,13 @@ import (
 	"fmt"
 	"shortlink/internal/model"
 	"shortlink/internal/repo"
+	"strings"
 	"time"
 
-	"github.com/bits-and-blooms/bloom/v3"
+	// 移除了 github.com/bits-and-blooms/bloom/v3
 
-	// 可选：用于判断唯一键冲突（PostgreSQL 示例）
 	"github.com/lib/pq"
+	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
 )
 
@@ -34,7 +35,7 @@ type URLService struct {
 	cache              Cacher
 	baseURL            string
 	logger             *zap.Logger
-	bloomFilter        *bloom.BloomFilter
+	redisClient        *redis.Client // 👈 新增：用于执行 BF 命令
 }
 
 func NewURLService(
@@ -43,7 +44,8 @@ func NewURLService(
 	defaultDuration time.Duration,
 	cache Cacher,
 	baseURL string,
-	bloomFilter *bloom.BloomFilter,
+	redisClient *redis.Client, // 👈 新增参数
+	logger *zap.Logger,
 ) *URLService {
 	return &URLService{
 		querier:            repo.New(db),
@@ -51,8 +53,45 @@ func NewURLService(
 		defaultDuration:    defaultDuration,
 		cache:              cache,
 		baseURL:            baseURL,
-		logger:             zap.L(),
-		bloomFilter:        bloomFilter,
+		logger:             logger,
+		redisClient:        redisClient, // 👈 注入
+	}
+}
+
+// checkBloomFilter 检查短码是否可能存在（true = 可能存在，false = 绝对不存在）
+// 若 Redis 不支持 BF 命令或出错，返回 true（安全降级：放行到缓存层）
+func (s *URLService) checkBloomFilter(ctx context.Context, shortCode string) (bool, error) {
+	result, err := s.redisClient.Do(ctx, "BF.EXISTS", "shortcodes_bf", shortCode).Result()
+	if err != nil {
+		if strings.Contains(err.Error(), "unknown command") ||
+			strings.Contains(err.Error(), "module not loaded") {
+			s.logger.Warn("Redis does not support Bloom Filter, skipping...", zap.Error(err))
+			return true, nil // 降级：当作可能存在
+		}
+		return false, fmt.Errorf("bloom filter check failed: %w", err)
+	}
+
+	// 💡 关键修复：兼容 int64、int、bool 等可能的返回类型
+	switch v := result.(type) {
+	case int64:
+		return v == 1, nil
+	case int:
+		return v == 1, nil
+	case bool:
+		return v, nil // Redis 可能返回 true/false（RESP3）
+	default:
+		return false, fmt.Errorf("unexpected bloom filter response type: %T, value: %v", result, result)
+	}
+}
+
+// addToBloomFilter 将短码加入布隆过滤器（失败仅记录日志）
+func (s *URLService) addToBloomFilter(ctx context.Context, shortCode string) {
+	err := s.redisClient.Do(ctx, "BF.ADD", "shortcodes_bf", shortCode).Err()
+	if err != nil {
+		s.logger.Warn("Failed to add short code to Bloom filter",
+			zap.String("short_code", shortCode),
+			zap.Error(err))
+		// 降级：不影响主流程
 	}
 }
 
@@ -61,7 +100,6 @@ func (s *URLService) CreateURL(ctx context.Context, req model.CreateURLRequest) 
 	var isCustom bool
 	var expiredAt time.Time
 
-	// 处理自定义短码
 	if req.CustomCode != "" {
 		isAvailable, err := s.querier.IsShortCodeAvailable(ctx, req.CustomCode)
 		if err != nil {
@@ -73,18 +111,15 @@ func (s *URLService) CreateURL(ctx context.Context, req model.CreateURLRequest) 
 		shortCode = req.CustomCode
 		isCustom = true
 	} else {
-		// ✅ 使用 Snowflake + Base62 直接生成，无需查重！
 		shortCode = s.shortCodeGenerator.GenerateShortCode()
 	}
 
-	// 设置过期时间
 	if req.Duration == nil {
 		expiredAt = time.Now().Add(s.defaultDuration)
 	} else {
 		expiredAt = time.Now().Add(time.Hour * time.Duration(*req.Duration))
 	}
 
-	// 插入数据库
 	url, err := s.querier.CreateURL(ctx, repo.CreateURLParams{
 		OriginalUrl: req.OriginalURL,
 		ShortCode:   shortCode,
@@ -92,20 +127,17 @@ func (s *URLService) CreateURL(ctx context.Context, req model.CreateURLRequest) 
 		ExpiredAt:   expiredAt,
 	})
 	if err != nil {
-		// ⚠️ 防御性处理：极小概率下（如时钟回拨、machineID重复）可能冲突
 		if isDuplicateKeyError(err) {
-			// 注意：Snowflake 理论上不应冲突，若发生说明部署有误
 			return nil, fmt.Errorf("short code conflict (possible clock drift or duplicate machine ID)")
 		}
 		return nil, err
 	}
 
-	// 👇 关键：成功创建后，加入布隆过滤器
-	s.bloomFilter.AddString(shortCode) // ✅ 线程安全！
+	// 👇 替换：加入 RedisBloom（而非本地 Bloom）
+	s.addToBloomFilter(ctx, shortCode)
 
 	// 写入缓存
 	if err := s.cache.SetURL(ctx, url); err != nil {
-		// 仅记录日志，不中断流程
 		s.logger.Warn("缓存写入失败（已降级）",
 			zap.String("short_code", shortCode),
 			zap.Error(err))
@@ -118,71 +150,61 @@ func (s *URLService) CreateURL(ctx context.Context, req model.CreateURLRequest) 
 }
 
 func (s *URLService) GetURL(ctx context.Context, shortCode string) (string, error) {
-	// 👇 第一层：布隆过滤器快速判断
-
 	s.logger.Info("📥 收到短码查询", zap.String("short_code", shortCode))
 
-	exists := s.bloomFilter.TestString(shortCode)
-	s.logger.Info("🔍 布隆过滤器检查结果",
-		zap.String("short_code", shortCode),
-		zap.Bool("may_exist", exists))
-
-	if !exists {
+	// 🔹 第一层：RedisBloom 快速过滤（替代本地 Bloom）
+	existsInBloom, err := s.checkBloomFilter(ctx, shortCode)
+	if err != nil {
+		s.logger.Warn("Bloom filter check error, falling back to cache", zap.Error(err))
+		// 注意：checkBloomFilter 内部已处理 unknown command，这里 err 是其他错误
+		// 为安全起见，我们仍继续走缓存（不提前返回）
+	} else if !existsInBloom {
+		s.logger.Info("🔍 Bloom filter says NOT EXISTS", zap.String("short_code", shortCode))
 		return "", errors.New("short code not found")
 	}
 
-	s.logger.Info("✅ 布隆过滤器放行，继续查缓存/DB", zap.String("short_code", shortCode))
+	s.logger.Info("✅ Bloom filter passed, checking cache/DB", zap.String("short_code", shortCode))
 
-	// 1️⃣ 先查缓存
+	// 后续逻辑完全不变
 	url, err := s.cache.GetURL(ctx, shortCode)
 	if err != nil {
 		return "", err
 	}
 
-	// 缓存命中
 	if url != nil {
 		s.logger.Info("✅ 缓存命中", zap.String("code", shortCode))
-
-		// 如果是“空值占位符”，说明短码不存在
 		if url.OriginalUrl == "" {
 			return "", errors.New("short code not found")
 		}
-		// 检查是否已过期（应用层校验）
 		if url.ExpiredAt.Before(time.Now()) {
-			// 过期了，删缓存，当作未命中
-			_ = s.cache.DeleteURL(ctx, shortCode) // 我们稍后加这个方法
+			_ = s.cache.DeleteURL(ctx, shortCode)
 			return "", errors.New("short code expired")
 		}
 		return url.OriginalUrl, nil
 	}
 
-	// 2️⃣ 缓存未命中 → 查数据库
 	url2, err := s.querier.GetURLByShortCode(ctx, shortCode)
 	if err != nil {
-		s.logger.Info("🔍 缓存未命中", zap.String("code", shortCode))
 		if errors.Is(err, sql.ErrNoRows) {
-			// ⭐ 关键：缓存“空结果”，防止穿透
 			placeholder := repo.Url{
 				ShortCode:   shortCode,
-				OriginalUrl: "",                              // 标记为空
-				ExpiredAt:   time.Now().Add(2 * time.Minute), // 只缓存 2 分钟
+				OriginalUrl: "",
+				ExpiredAt:   time.Now().Add(2 * time.Minute),
 			}
-			_ = s.cache.SetURL(ctx, placeholder) // 忽略错误，降级
+			_ = s.cache.SetURL(ctx, placeholder)
 			return "", errors.New("short code not found")
 		}
 		return "", err
 	}
 
-	// 3️⃣ 数据库查到 → 回种缓存
-	_ = s.cache.SetURL(ctx, url2) // 降级处理
-
+	_ = s.cache.SetURL(ctx, url2)
 	return url2.OriginalUrl, nil
 }
+
 func (s *URLService) DeleteURL(ctx context.Context) error {
 	return s.querier.DeleteURLExpired(ctx)
 }
 
-// isDuplicateKeyError 判断是否为数据库唯一键冲突（PostgreSQL）
 func isDuplicateKeyError(err error) bool {
 	var pqErr *pq.Error
 	return errors.As(err, &pqErr) && pqErr.Code == "23505"
