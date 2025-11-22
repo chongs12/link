@@ -4,6 +4,7 @@ package validator
 import (
 	"net"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -19,6 +20,8 @@ type Validator struct {
 // New 创建带自定义规则的 validator
 func New() *Validator {
 	v := validator.New()
+
+	devMode := os.Getenv("DEV_MODE") == "true"
 
 	// 自定义验证器：port_str
 	_ = v.RegisterValidation("port_str", func(fl validator.FieldLevel) bool {
@@ -58,6 +61,9 @@ func New() *Validator {
 
 		if parsed.Scheme != "http" && parsed.Scheme != "https" {
 			return false
+		}
+		if devMode {
+			return true
 		}
 
 		return isPubliclyRoutableHost(parsed.Host)

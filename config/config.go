@@ -140,10 +140,7 @@ func (s ShortCodeConfig) Validate() error {
 			return fmt.Errorf("machine_id must be 0 for type 'random', got %d", s.MachineID)
 		}
 	case ShortCodeTypeSnowflake:
-		if s.Length != 0 {
-			// snowflake 长度由算法决定，不应由用户配置
-			return fmt.Errorf("length is not configurable for type 'snowflake'")
-		}
+
 		if s.MachineID < 0 || s.MachineID > 1023 {
 			return fmt.Errorf("machine_id must be between 0 and 1023 for type 'snowflake', got %d", s.MachineID)
 		}
