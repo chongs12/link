@@ -1,3 +1,4 @@
+// api/url.go
 package api
 
 import (
@@ -21,12 +22,12 @@ type URLService interface {
 
 type URLHandler struct {
 	urlService URLService
-	validator  *validator.CustomValidator // 👈 新增
+	validator  *validator.Validator // 👈 修改为新类型
 	logger     *zap.Logger
 	metrics    *metrics.Metrics
 }
 
-func NewURLHandler(urlService URLService, v *validator.CustomValidator, logger *zap.Logger, metrics *metrics.Metrics) *URLHandler {
+func NewURLHandler(urlService URLService, v *validator.Validator, logger *zap.Logger, metrics *metrics.Metrics) *URLHandler {
 	return &URLHandler{
 		urlService: urlService,
 		validator:  v,
@@ -57,16 +58,8 @@ func (h *URLHandler) CreateURL(c echo.Context) error {
 		return echo.NewHTTPError(http.StatusBadRequest, "Invalid JSON format")
 	}
 
-	// 👇 新增：API 层校验 CustomCode 字符集（纵深防御）
-	if req.CustomCode != "" {
-		if !shortcodeRegexp.MatchString(req.CustomCode) {
-			h.logger.Warn("非法 CustomCode 字符",
-				zap.String("custom_code", req.CustomCode),
-				zap.String("remote_ip", c.RealIP()),
-			)
-			return echo.NewHTTPError(http.StatusBadRequest, "custom_code must contain only letters and digits")
-		}
-	}
+	// ✅ 移除手动 shortcodeRegexp 校验！
+	// 现在由 validator 的 `shortcode_safe` tag 统一处理（见 model）
 
 	if err := h.validator.Validate(&req); err != nil {
 		h.logger.Warn("请求参数校验失败",
@@ -88,13 +81,11 @@ func (h *URLHandler) CreateURL(c echo.Context) error {
 		return echo.NewHTTPError(http.StatusInternalServerError, "Internal server error")
 	}
 
-	// ✅ 从 ShortURL 提取短码（如 https://ex.co/abc123 → abc123）
 	shortCode := filepath.Base(resp.ShortURL)
 
-	// ✅ 记录语义日志（使用 req.OriginalURL + 提取的 shortCode）
 	h.logger.Info("✅ CREATE 短链接创建成功",
 		zap.String("short_code", shortCode),
-		zap.String("original_url", req.OriginalURL), // 来自请求体
+		zap.String("original_url", req.OriginalURL),
 		zap.String("short_url", resp.ShortURL),
 		zap.String("request_id", c.Response().Header().Get(echo.HeaderXRequestID)),
 		zap.String("remote_ip", c.RealIP()),
@@ -117,7 +108,6 @@ func (h *URLHandler) Redirect(c echo.Context) error {
 		return echo.NewHTTPError(http.StatusNotFound, "Not found")
 	}
 
-	// 🔁 语义日志：记录跳转
 	h.logger.Info("🔁 REDIRECT 短链接跳转",
 		zap.String("short_code", shortCode),
 		zap.String("original_url", originalURL),

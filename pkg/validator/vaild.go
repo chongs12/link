@@ -11,13 +11,17 @@ import (
 	"github.com/go-playground/validator/v10"
 )
 
-var validate *validator.Validate
+// Validator 封装 validator 实例，支持依赖注入
+type Validator struct {
+	v *validator.Validate
+}
 
-func init() {
-	validate = validator.New()
+// New 创建带自定义规则的 validator
+func New() *Validator {
+	v := validator.New()
 
-	// 注册自定义验证器：字符串形式的端口（如 "587"）
-	_ = validate.RegisterValidation("port_str", func(fl validator.FieldLevel) bool {
+	// 自定义验证器：port_str
+	_ = v.RegisterValidation("port_str", func(fl validator.FieldLevel) bool {
 		portStr := fl.Field().String()
 		if portStr == "" {
 			return false
@@ -29,24 +33,20 @@ func init() {
 		return port >= 1 && port <= 65535
 	})
 
+	// shortcode_safe：仅字母数字
 	var shortcodeRegexp = regexp.MustCompile(`^[a-zA-Z0-9]+$`)
-
-	_ = validate.RegisterValidation("shortcode_safe", func(fl validator.FieldLevel) bool {
+	_ = v.RegisterValidation("shortcode_safe", func(fl validator.FieldLevel) bool {
 		code := fl.Field().String()
-		if code == "" {
-			return false
-		}
-		return shortcodeRegexp.MatchString(code)
+		return code != "" && shortcodeRegexp.MatchString(code)
 	})
 
-	// 自定义：BaseURL 不能以 / 结尾
-	_ = validate.RegisterValidation("safe_baseurl", func(fl validator.FieldLevel) bool {
+	// safe_baseurl：强化 SSRF 防护（解析 DNS 并校验所有 IP）
+	_ = v.RegisterValidation("safe_baseurl", func(fl validator.FieldLevel) bool {
 		uStr := fl.Field().String()
 		if uStr == "" {
 			return false
 		}
 
-		// 不能以 / 结尾
 		if strings.HasSuffix(uStr, "/") {
 			return false
 		}
@@ -56,43 +56,57 @@ func init() {
 			return false
 		}
 
-		// 只允许 http/https
 		if parsed.Scheme != "http" && parsed.Scheme != "https" {
 			return false
 		}
 
-		// 关键：检查 host 是否为公网可路由
 		return isPubliclyRoutableHost(parsed.Host)
 	})
+
+	return &Validator{v: v}
 }
 
-// isPubliclyRoutableHost 检查 host 是否为公网可路由地址
+// isPubliclyRoutableHost 解析 host 并确保所有 IP 均为公网地址
 func isPubliclyRoutableHost(host string) bool {
-	// 分离 host 和 port
 	hostWithoutPort := host
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		hostWithoutPort = h
 	}
 
-	// 解析为 IP（如果是域名，先跳过；但若解析出私有 IP 也应拒绝）
-	ip := net.ParseIP(hostWithoutPort)
-	if ip == nil {
-		// 是域名，暂时认为“可能安全”（生产中建议结合 DNS 解析 + IP 校验）
-		// 但禁止明显危险的域名如 "localhost"
-		lower := strings.ToLower(hostWithoutPort)
-		return lower != "localhost" &&
-			!strings.HasSuffix(lower, ".local") &&
-			!strings.HasPrefix(lower, "127.") // 防止 127.0.0.1 形式混入
+	lower := strings.ToLower(hostWithoutPort)
+	if lower == "localhost" ||
+		strings.HasSuffix(lower, ".local") ||
+		strings.HasPrefix(lower, "127.") {
+		return false
 	}
 
-	// 如果是 IPv4 或 IPv6，检查是否为私有/保留地址
+	// 尝试解析为 IP（如 192.168.1.1）
+	if ip := net.ParseIP(hostWithoutPort); ip != nil {
+		return isPublicIP(ip)
+	}
+
+	// 是域名：必须能解析，且所有 A/AAAA 记录均为公网 IP
+	ips, err := net.LookupIP(hostWithoutPort)
+	if err != nil {
+		return false // 无法解析视为不安全
+	}
+
+	for _, ip := range ips {
+		if !isPublicIP(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+// isPublicIP 判断是否为公网 IP
+func isPublicIP(ip net.IP) bool {
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() ||
 		ip.IsUnspecified() {
 		return false
 	}
 
-	// 特殊保留地址段（额外防护）
 	privateCIDRs := []string{
 		"0.0.0.0/8",
 		"10.0.0.0/8",
@@ -100,35 +114,25 @@ func isPubliclyRoutableHost(host string) bool {
 		"172.16.0.0/12",
 		"192.168.0.0/16",
 		"198.18.0.0/15",
-		"224.0.0.0/4", // 多播
-		"::1/128",     // IPv6 loopback
-		"fc00::/7",    // IPv6 private
-		"fe80::/10",   // IPv6 link-local
+		"224.0.0.0/4",
+		"::1/128",
+		"fc00::/7",
+		"fe80::/10",
 	}
 
 	for _, cidr := range privateCIDRs {
 		_, ipNet, _ := net.ParseCIDR(cidr)
-		if ipNet.Contains(ip) {
+		if ipNet != nil && ipNet.Contains(ip) {
 			return false
 		}
 	}
-
 	return true
 }
 
-type CustomValidator struct {
-	validator *validator.Validate
-}
-
-func NewCustomValidator() *CustomValidator {
-	return &CustomValidator{
-		validator: validate, // ✅ 使用带自定义规则的全局实例
-	}
-}
-
-func (c *CustomValidator) Validate(i interface{}) error {
+// Validate 执行结构体校验
+func (val *Validator) Validate(i interface{}) error {
 	if i == nil {
 		return nil
 	}
-	return c.validator.Struct(i)
+	return val.v.Struct(i)
 }
