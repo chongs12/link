@@ -4,64 +4,74 @@ package middlewares
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
-	"sync"
+	"sync/atomic"
 	"time"
-
-	"github.com/google/uuid"
 
 	"github.com/labstack/echo/v4"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
-	"golang.org/x/time/rate"
 )
-
-// var globalCounter uint64 // 全局单调递增计数器，用于生成唯一后缀
 
 const (
 	DefaultLimit     = 100
 	DefaultWindowSec = 60
+
+	// 预定义 Lua 脚本（滑动窗口限流）
+	rateLimitScript = `
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+local count = redis.call('ZCARD', KEYS[1])
+if count >= tonumber(ARGV[2]) then
+    return -1
+end
+redis.call('ZADD', KEYS[1], ARGV[3], ARGV[4])
+redis.call('EXPIRE', KEYS[1], ARGV[5])
+return count + 1
+`
 )
 
+var (
+	// 全局单调递增计数器，用于生成轻量唯一 ID
+	globalCounter int64
+)
+
+// isValidIP 检查是否为合法公网或私网 IPv4/IPv6 地址
+func isValidIP(ip string) bool {
+	if ip == "" || ip == "unknown" {
+		return false
+	}
+	parsed := net.ParseIP(ip)
+	return parsed != nil
+}
+
 type RateLimiter struct {
-	redis         *redis.Client
-	limit         int
-	window        time.Duration
-	logger        *zap.Logger
-	localLimiters sync.Map // map[string]*rate.Limiter
+	redis     *redis.Client
+	limit     int
+	window    time.Duration
+	logger    *zap.Logger
+	scriptSHA string // 预加载的脚本 SHA1
 }
 
 func NewRateLimiter(redis *redis.Client, limit int, windowSec int, logger *zap.Logger) *RateLimiter {
-	return &RateLimiter{
+	rl := &RateLimiter{
 		redis:  redis,
 		limit:  limit,
 		window: time.Duration(windowSec) * time.Second,
 		logger: logger,
 	}
-}
 
-// getLocalLimiter 获取或创建基于 IP 的本地令牌桶限流器
-func (rl *RateLimiter) getLocalLimiter(ip string) *rate.Limiter {
-	key := "local:" + ip
-	if limiter, ok := rl.localLimiters.Load(key); ok {
-		return limiter.(*rate.Limiter)
+	// 预加载 Lua 脚本，获取 SHA1
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if sha, err := rl.redis.ScriptLoad(ctx, rateLimitScript).Result(); err == nil {
+		rl.scriptSHA = sha
+		logger.Info("Rate limit Lua script loaded", zap.String("sha1", sha))
+	} else {
+		logger.Warn("Failed to preload rate limit script, fallback to EVAL", zap.Error(err))
 	}
 
-	// 计算每秒速率：例如 100 次 / 60 秒 ≈ 1.67 req/s
-	r := float64(rl.limit) / rl.window.Seconds()
-	// 限制 burst 防止过大突发（可选优化）
-	maxBurst := rl.limit
-	if maxBurst > 50 {
-		maxBurst = 50
-	}
-
-	newLimiter := rate.NewLimiter(rate.Limit(r), maxBurst)
-
-	actual, loaded := rl.localLimiters.LoadOrStore(key, newLimiter)
-	if loaded {
-		return actual.(*rate.Limiter)
-	}
-	return newLimiter
+	return rl
 }
 
 func (rl *RateLimiter) Middleware() echo.MiddlewareFunc {
@@ -72,61 +82,62 @@ func (rl *RateLimiter) Middleware() echo.MiddlewareFunc {
 			}
 
 			ip := c.RealIP()
-			if ip == "" {
-				ip = "unknown"
+			var key string
+
+			// 对非法或无法识别的 IP，使用固定兜底 key（防止 DoS 利用 unknown）
+			if !isValidIP(ip) {
+				key = "rate_limit:invalid_ip"
+				rl.logger.Debug("Invalid or missing IP, using fallback key", zap.String("raw_ip", ip))
+			} else {
+				key = fmt.Sprintf("rate_limit:%s", ip)
 			}
 
-			// 使用 IP 作为限流键（简单可靠）
-			key := fmt.Sprintf("rate_limit:%s", ip)
+			// ✅ 使用请求上下文，支持客户端取消或超时
+			ctx := c.Request().Context()
 
-			ctx := context.Background()
 			nowMs := time.Now().UnixMilli()
 			windowStartMs := nowMs - rl.window.Milliseconds()
 			expireSec := int(rl.window.Seconds()) * 2
 
-			member := uuid.New().String()
+			// ✅ 轻量唯一 member：时间戳 + 全局原子计数器
+			member := fmt.Sprintf("%d-%d", nowMs, atomic.AddInt64(&globalCounter, 1))
 
-			script := `
--- 清理窗口外的记录（score < windowStartMs）
-redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
--- 获取当前窗口内请求数
-local count = redis.call('ZCARD', KEYS[1])
-if count < tonumber(ARGV[2]) then
-    -- 添加唯一 member，score = 当前毫秒时间戳
-    redis.call('ZADD', KEYS[1], ARGV[3], ARGV[4])
-    redis.call('EXPIRE', KEYS[1], ARGV[5])
-    return count + 1
-else
-    return -1
-end
-`
+			// 执行限流脚本（优先用 EVALSHA，失败则回退到 EVAL）
+			var result interface{}
+			var err error
 
-			result, err := rl.redis.Eval(ctx, script, []string{key},
-				windowStartMs, // ARGV[1]: 清理阈值
-				rl.limit,      // ARGV[2]: 最大请求数
-				nowMs,         // ARGV[3]: score
-				member,        // ARGV[4]: 唯一 member
-				expireSec,     // ARGV[5]: 过期时间（秒）
-			).Result()
+			if rl.scriptSHA != "" {
+				result, err = rl.redis.EvalSha(ctx, rl.scriptSHA, []string{key},
+					windowStartMs, rl.limit, nowMs, member, expireSec,
+				).Result()
+				// 如果 SHA 不存在（如 Redis 重启），回退到 EVAL
+				if err != nil && isNOSCRIPTError(err) {
+					rl.logger.Debug("Redis script SHA missing, falling back to EVAL")
+					result, err = rl.redis.Eval(ctx, rateLimitScript, []string{key},
+						windowStartMs, rl.limit, nowMs, member, expireSec,
+					).Result()
+				}
+			} else {
+				result, err = rl.redis.Eval(ctx, rateLimitScript, []string{key},
+					windowStartMs, rl.limit, nowMs, member, expireSec,
+				).Result()
+			}
 
 			if err != nil {
-				// ❗ Redis 限流失败：降级到本地令牌桶（Fail-Closed with fallback）
-				rl.logger.Warn("Redis 限流失效，降级到本地限流", zap.String("ip", ip), zap.Error(err))
-
-				localLimiter := rl.getLocalLimiter(ip)
-				if !localLimiter.Allow() {
-					rl.logger.Warn("本地限流触发", zap.String("ip", ip))
-					return c.JSON(http.StatusTooManyRequests, map[string]any{
-						"error":               "too many requests",
-						"retry_after_seconds": int(rl.window.Seconds()),
-					})
-				}
-				// 本地限流未满，允许请求通过
-				return next(c)
+				rl.logger.Error("Redis rate limit execution failed",
+					zap.String("ip", ip),
+					zap.String("key", key),
+					zap.Error(err))
+				return c.JSON(http.StatusTooManyRequests, map[string]any{
+					"error":               "system busy, please try again later",
+					"retry_after_seconds": int(rl.window.Seconds()),
+				})
 			}
 
 			if result == int64(-1) {
-				rl.logger.Warn("Redis 限流触发", zap.String("ip", ip))
+				rl.logger.Warn("Rate limit exceeded",
+					zap.String("ip", ip),
+					zap.String("key", key))
 				return c.JSON(http.StatusTooManyRequests, map[string]any{
 					"error":               "too many requests",
 					"retry_after_seconds": int(rl.window.Seconds()),
@@ -136,4 +147,9 @@ end
 			return next(c)
 		}
 	}
+}
+
+// isNOSCRIPTError 判断是否为 Redis 的 NOSCRIPT 错误（脚本未加载）
+func isNOSCRIPTError(err error) bool {
+	return err != nil && redis.HasErrorPrefix(err, "NOSCRIPT")
 }

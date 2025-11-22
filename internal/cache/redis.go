@@ -32,11 +32,18 @@ func NewRedisCache(redisCfg config.RedisConfig, cacheTTL time.Duration) (*RedisC
 }
 
 func (c *RedisCache) SetURL(ctx context.Context, url repo.Url) error {
-	data, err := json.Marshal(url)
-	if err != nil {
-		return err
-	}
-	return c.client.Set(ctx, url.ShortCode, data, c.cacheTTL).Err() // ✅ 安全使用
+    data, err := json.Marshal(url)
+    if err != nil {
+        return err
+    }
+    ttl := time.Until(url.ExpiredAt)
+    if ttl <= 0 {
+        ttl = time.Second
+    }
+    if ttl > c.cacheTTL {
+        ttl = c.cacheTTL
+    }
+    return c.client.Set(ctx, url.ShortCode, data, ttl).Err()
 }
 
 func (c *RedisCache) GetURL(ctx context.Context, shortCode string) (*repo.Url, error) {

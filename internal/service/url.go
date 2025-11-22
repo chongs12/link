@@ -4,14 +4,13 @@ package service
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"shortlink/internal/model"
 	"shortlink/internal/repo"
 
 	"time"
-
-	// 移除了 github.com/bits-and-blooms/bloom/v3
 
 	"github.com/lib/pq"
 
@@ -88,21 +87,33 @@ func NewURLService(
 // }
 
 // addToBloomFilter 将短码加入布隆过滤器（失败仅记录日志）
-// func (s *URLService) addToBloomFilter(ctx context.Context, shortCode string) {
-// 	err := s.redisClient.Do(ctx, "BF.ADD", "shortcodes_bf", shortCode).Err()
-// 	if err != nil {
-// 		s.logger.Warn("Failed to add short code to Bloom filter",
-// 			zap.String("short_code", shortCode),
-// 			zap.Error(err))
-// 		// 降级：不影响主流程
-// 	}
-// }
+//
+//	func (s *URLService) addToBloomFilter(ctx context.Context, shortCode string) {
+//		err := s.redisClient.Do(ctx, "BF.ADD", "shortcodes_bf", shortCode).Err()
+//		if err != nil {
+//			s.logger.Warn("Failed to add short code to Bloom filter",
+//				zap.String("short_code", shortCode),
+//				zap.Error(err))
+//			// 降级：不影响主流程
+//		}
+//	}
+const (
+	maxShortCodeRetries = 5 // 最多重试 5 次
+)
+
+var ErrShortCodeConflictTooManyTimes = errors.New("failed to generate unique short code after max retries")
 
 func (s *URLService) CreateURL(ctx context.Context, req model.CreateURLRequest) (*model.CreateURLResponse, error) {
-	var shortCode string
-	var isCustom bool
+
 	var expiredAt time.Time
 
+	if req.Duration == nil {
+		expiredAt = time.Now().Add(s.defaultDuration)
+	} else {
+		expiredAt = time.Now().Add(time.Hour * time.Duration(*req.Duration))
+	}
+
+	// 处理自定义短码（不重试）
 	if req.CustomCode != "" {
 		isAvailable, err := s.querier.IsShortCodeAvailable(ctx, req.CustomCode)
 		if err != nil {
@@ -111,41 +122,78 @@ func (s *URLService) CreateURL(ctx context.Context, req model.CreateURLRequest) 
 		if !isAvailable {
 			return nil, fmt.Errorf("custom short code %q is not available", req.CustomCode)
 		}
-		shortCode = req.CustomCode
-		isCustom = true
-	} else {
-		shortCode = s.shortCodeGenerator.GenerateShortCode()
-	}
-
-	if req.Duration == nil {
-		expiredAt = time.Now().Add(s.defaultDuration)
-	} else {
-		expiredAt = time.Now().Add(time.Hour * time.Duration(*req.Duration))
-	}
-
-	url, err := s.querier.CreateURL(ctx, repo.CreateURLParams{
-		OriginalUrl: req.OriginalURL,
-		ShortCode:   shortCode,
-		IsCustom:    isCustom,
-		ExpiredAt:   expiredAt,
-	})
-	if err != nil {
-		if isDuplicateKeyError(err) {
-			return nil, fmt.Errorf("short code conflict (possible clock drift or duplicate machine ID)")
+		url, err := s.querier.CreateURL(ctx, repo.CreateURLParams{
+			OriginalUrl: req.OriginalURL,
+			ShortCode:   req.CustomCode,
+			IsCustom:    true,
+			ExpiredAt:   expiredAt,
+		})
+		if err != nil {
+			return nil, err
 		}
-		return nil, err
+		if err := s.cache.SetURL(ctx, url); err != nil {
+			s.logger.Warn("缓存写入失败（已降级）", zap.String("short_code", req.CustomCode), zap.Error(err))
+		}
+		return &model.CreateURLResponse{
+			ShortURL:  s.baseURL + "/" + req.CustomCode,
+			ExpiresAt: url.ExpiredAt,
+		}, nil
 	}
 
-	//  替换：加入 RedisBloom（而非本地 Bloom）
-	// s.addToBloomFilter(ctx, shortCode)
+	// 👇 自动生成短码：带重试逻辑
+	var shortCode string
+	var url repo.Url
+	var err error
 
-	// 写入缓存
+	for attempt := 0; attempt <= maxShortCodeRetries; attempt++ {
+		shortCode = s.shortCodeGenerator.GenerateShortCode()
+
+		url, err = s.querier.CreateURL(ctx, repo.CreateURLParams{
+			OriginalUrl: req.OriginalURL,
+			ShortCode:   shortCode,
+			IsCustom:    false,
+			ExpiredAt:   expiredAt,
+		})
+
+		if err == nil {
+			// 成功！跳出循环
+			break
+		}
+
+		// 如果不是唯一键冲突，直接返回错误
+		if !isDuplicateKeyError(err) {
+			return nil, err
+		}
+
+		// 是冲突，且还有重试次数 → 继续
+		if attempt < maxShortCodeRetries {
+			s.logger.Debug("短码冲突，重试生成",
+				zap.String("short_code", shortCode),
+				zap.Int("attempt", attempt+1))
+			// 可选：加微小 jitter 避免雪崩
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Duration(attempt*10) * time.Millisecond):
+				// 继续下一次重试
+			}
+		}
+	}
+
+	// 所有重试都失败了
+	if err != nil {
+		s.logger.Error("短码生成重试耗尽", zap.Error(err))
+		return nil, ErrShortCodeConflictTooManyTimes
+	}
+
+	// 写入缓存（失败降级）
 	if err := s.cache.SetURL(ctx, url); err != nil {
 		s.logger.Warn("缓存写入失败（已降级）",
 			zap.String("short_code", shortCode),
 			zap.Error(err))
 	}
 
+	// ✅ 成功返回
 	return &model.CreateURLResponse{
 		ShortURL:  s.baseURL + "/" + shortCode,
 		ExpiresAt: url.ExpiredAt,
@@ -171,7 +219,7 @@ func (s *URLService) GetURL(ctx context.Context, shortCode string) (string, erro
 	// 后续逻辑完全不变
 	url, err := s.cache.GetURL(ctx, shortCode)
 	if err != nil {
-		return "", err
+		s.logger.Warn("cache get failed, fallback to DB", zap.Error(err))
 	}
 
 	if url != nil {
@@ -200,6 +248,11 @@ func (s *URLService) GetURL(ctx context.Context, shortCode string) (string, erro
 		return "", err
 	}
 
+	if url2.ExpiredAt.Before(time.Now()) {
+		_ = s.cache.DeleteURL(ctx, shortCode)
+		return "", errors.New("short code expired")
+	}
+
 	_ = s.cache.SetURL(ctx, url2)
 	return url2.OriginalUrl, nil
 }
@@ -210,7 +263,47 @@ func (s *URLService) DeleteURL(ctx context.Context) error {
 		return ctx.Err()
 	default:
 	}
-	return s.querier.DeleteURLExpired(ctx)
+	if err := s.querier.DeleteURLExpired(ctx); err != nil {
+		return err
+	}
+
+	active, err := s.querier.ListAllActiveShortCodes(ctx)
+	if err != nil {
+		return err
+	}
+	activeSet := make(map[string]struct{}, len(active))
+	for _, code := range active {
+		activeSet[code] = struct{}{}
+	}
+
+	var cursor uint64
+	for {
+		keys, next, err := s.redisClient.Scan(ctx, cursor, "*", 1000).Result()
+		if err != nil {
+			break
+		}
+		cursor = next
+		for _, k := range keys {
+			val, err := s.redisClient.Get(ctx, k).Bytes()
+			if err != nil {
+				continue
+			}
+			var u repo.Url
+			if json.Unmarshal(val, &u) != nil {
+				continue
+			}
+			if u.ShortCode != k {
+				continue
+			}
+			if _, ok := activeSet[k]; !ok {
+				_ = s.cache.DeleteURL(ctx, k)
+			}
+		}
+		if cursor == 0 {
+			break
+		}
+	}
+	return nil
 }
 
 func isDuplicateKeyError(err error) bool {
