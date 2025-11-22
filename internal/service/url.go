@@ -8,12 +8,13 @@ import (
 	"fmt"
 	"shortlink/internal/model"
 	"shortlink/internal/repo"
-	"strings"
+
 	"time"
 
 	// 移除了 github.com/bits-and-blooms/bloom/v3
 
 	"github.com/lib/pq"
+
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
 )
@@ -36,6 +37,7 @@ type URLService struct {
 	baseURL            string
 	logger             *zap.Logger
 	redisClient        *redis.Client // 👈 新增：用于执行 BF 命令
+
 }
 
 func NewURLService(
@@ -59,41 +61,42 @@ func NewURLService(
 }
 
 // checkBloomFilter 检查短码是否可能存在（true = 可能存在，false = 绝对不存在）
-// 若 Redis 不支持 BF 命令或出错，返回 true（安全降级：放行到缓存层）
-func (s *URLService) checkBloomFilter(ctx context.Context, shortCode string) (bool, error) {
-	result, err := s.redisClient.Do(ctx, "BF.EXISTS", "shortcodes_bf", shortCode).Result()
-	if err != nil {
-		if strings.Contains(err.Error(), "unknown command") ||
-			strings.Contains(err.Error(), "module not loaded") {
-			s.logger.Warn("Redis does not support Bloom Filter, skipping...", zap.Error(err))
-			return true, nil // 降级：当作可能存在
-		}
-		return false, fmt.Errorf("bloom filter check failed: %w", err)
-	}
+// // 若 Redis 不支持 BF 命令或出错，返回 true（安全降级：放行到缓存层）
+// func (s *URLService) checkBloomFilter(ctx context.Context, shortCode string) (bool, error) {
+// 	result, err := s.redisClient.Do(ctx, "BF.EXISTS", "shortcodes_bf", shortCode).Result()
+// 	if err != nil {
+// 		if strings.Contains(err.Error(), "unknown command") ||
+// 			strings.Contains(err.Error(), "module not loaded") {
+// 			s.logger.Warn("Redis does not support Bloom Filter, skipping...", zap.Error(err))
 
-	// 💡 关键修复：兼容 int64、int、bool 等可能的返回类型
-	switch v := result.(type) {
-	case int64:
-		return v == 1, nil
-	case int:
-		return v == 1, nil
-	case bool:
-		return v, nil // Redis 可能返回 true/false（RESP3）
-	default:
-		return false, fmt.Errorf("unexpected bloom filter response type: %T, value: %v", result, result)
-	}
-}
+// 			return true, nil // 降级：当作可能存在
+// 		}
+// 		return false, fmt.Errorf("bloom filter check failed: %w", err)
+// 	}
+
+// 	// 💡 关键修复：兼容 int64、int、bool 等可能的返回类型
+// 	switch v := result.(type) {
+// 	case int64:
+// 		return v == 1, nil
+// 	case int:
+// 		return v == 1, nil
+// 	case bool:
+// 		return v, nil // Redis 可能返回 true/false（RESP3）
+// 	default:
+// 		return false, fmt.Errorf("unexpected bloom filter response type: %T, value: %v", result, result)
+// 	}
+// }
 
 // addToBloomFilter 将短码加入布隆过滤器（失败仅记录日志）
-func (s *URLService) addToBloomFilter(ctx context.Context, shortCode string) {
-	err := s.redisClient.Do(ctx, "BF.ADD", "shortcodes_bf", shortCode).Err()
-	if err != nil {
-		s.logger.Warn("Failed to add short code to Bloom filter",
-			zap.String("short_code", shortCode),
-			zap.Error(err))
-		// 降级：不影响主流程
-	}
-}
+// func (s *URLService) addToBloomFilter(ctx context.Context, shortCode string) {
+// 	err := s.redisClient.Do(ctx, "BF.ADD", "shortcodes_bf", shortCode).Err()
+// 	if err != nil {
+// 		s.logger.Warn("Failed to add short code to Bloom filter",
+// 			zap.String("short_code", shortCode),
+// 			zap.Error(err))
+// 		// 降级：不影响主流程
+// 	}
+// }
 
 func (s *URLService) CreateURL(ctx context.Context, req model.CreateURLRequest) (*model.CreateURLResponse, error) {
 	var shortCode string
@@ -133,8 +136,8 @@ func (s *URLService) CreateURL(ctx context.Context, req model.CreateURLRequest) 
 		return nil, err
 	}
 
-	// 👇 替换：加入 RedisBloom（而非本地 Bloom）
-	s.addToBloomFilter(ctx, shortCode)
+	//  替换：加入 RedisBloom（而非本地 Bloom）
+	// s.addToBloomFilter(ctx, shortCode)
 
 	// 写入缓存
 	if err := s.cache.SetURL(ctx, url); err != nil {
@@ -150,20 +153,20 @@ func (s *URLService) CreateURL(ctx context.Context, req model.CreateURLRequest) 
 }
 
 func (s *URLService) GetURL(ctx context.Context, shortCode string) (string, error) {
-	s.logger.Info("📥 收到短码查询", zap.String("short_code", shortCode))
+	// s.logger.Info("📥 收到短码查询", zap.String("short_code", shortCode))
 
-	// 🔹 第一层：RedisBloom 快速过滤（替代本地 Bloom）
-	existsInBloom, err := s.checkBloomFilter(ctx, shortCode)
-	if err != nil {
-		s.logger.Warn("Bloom filter check error, falling back to cache", zap.Error(err))
-		// 注意：checkBloomFilter 内部已处理 unknown command，这里 err 是其他错误
-		// 为安全起见，我们仍继续走缓存（不提前返回）
-	} else if !existsInBloom {
-		s.logger.Info("🔍 Bloom filter says NOT EXISTS", zap.String("short_code", shortCode))
-		return "", errors.New("short code not found")
-	}
+	// // 🔹 第一层：RedisBloom 快速过滤（替代本地 Bloom）
+	// existsInBloom, err := s.checkBloomFilter(ctx, shortCode)
+	// if err != nil {
+	// 	s.logger.Warn("Bloom filter check error, falling back to cache", zap.Error(err))
+	// 	// 注意：checkBloomFilter 内部已处理 unknown command，这里 err 是其他错误
+	// 	// 为安全起见，我们仍继续走缓存（不提前返回）
+	// } else if !existsInBloom {
+	// 	s.logger.Info("🔍 Bloom filter says NOT EXISTS", zap.String("short_code", shortCode))
+	// 	return "", errors.New("short code not found")
+	// }
 
-	s.logger.Info("✅ Bloom filter passed, checking cache/DB", zap.String("short_code", shortCode))
+	// s.logger.Info("✅ Bloom filter passed, checking cache/DB", zap.String("short_code", shortCode))
 
 	// 后续逻辑完全不变
 	url, err := s.cache.GetURL(ctx, shortCode)
@@ -202,6 +205,11 @@ func (s *URLService) GetURL(ctx context.Context, shortCode string) (string, erro
 }
 
 func (s *URLService) DeleteURL(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
 	return s.querier.DeleteURLExpired(ctx)
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"shortlink/internal/metrics"
 	"shortlink/internal/model"
 	"shortlink/pkg/validator"
@@ -44,7 +45,8 @@ func (h *URLHandler) CreateURL(c echo.Context) error {
 		}
 		h.metrics.HTTPRequestTotal.WithLabelValues("POST", "/api/url", status).Inc()
 		h.metrics.HTTPRequestDuration.WithLabelValues("POST", "/api/url").Observe(duration)
-	}() //  新增(t)
+	}()
+
 	var req model.CreateURLRequest
 	if err := c.Bind(&req); err != nil {
 		h.logger.Warn("请求绑定失败",
@@ -55,9 +57,18 @@ func (h *URLHandler) CreateURL(c echo.Context) error {
 		return echo.NewHTTPError(http.StatusBadRequest, "Invalid JSON format")
 	}
 
-	// 👇 手动校验，不再使用 c.Validate()
+	// 👇 新增：API 层校验 CustomCode 字符集（纵深防御）
+	if req.CustomCode != "" {
+		if !shortcodeRegexp.MatchString(req.CustomCode) {
+			h.logger.Warn("非法 CustomCode 字符",
+				zap.String("custom_code", req.CustomCode),
+				zap.String("remote_ip", c.RealIP()),
+			)
+			return echo.NewHTTPError(http.StatusBadRequest, "custom_code must contain only letters and digits")
+		}
+	}
+
 	if err := h.validator.Validate(&req); err != nil {
-		// 记录详细校验错误（可用于监控异常请求）
 		h.logger.Warn("请求参数校验失败",
 			zap.String("uri", c.Request().URL.Path),
 			zap.String("error", err.Error()),
@@ -68,7 +79,7 @@ func (h *URLHandler) CreateURL(c echo.Context) error {
 
 	resp, err := h.urlService.CreateURL(c.Request().Context(), req)
 	if err != nil {
-		h.metrics.URLCreateErrorTotal.Inc() // 记录失败请求(t)
+		h.metrics.URLCreateErrorTotal.Inc()
 		h.logger.Error("创建短链接失败",
 			zap.Error(err),
 			zap.String("original_url", req.OriginalURL),
@@ -76,32 +87,45 @@ func (h *URLHandler) CreateURL(c echo.Context) error {
 		)
 		return echo.NewHTTPError(http.StatusInternalServerError, "Internal server error")
 	}
-	h.metrics.URLCreateSuccessTotal.Inc() // 记录成功请求(t)
 
+	// ✅ 从 ShortURL 提取短码（如 https://ex.co/abc123 → abc123）
+	shortCode := filepath.Base(resp.ShortURL)
+
+	// ✅ 记录语义日志（使用 req.OriginalURL + 提取的 shortCode）
+	h.logger.Info("✅ CREATE 短链接创建成功",
+		zap.String("short_code", shortCode),
+		zap.String("original_url", req.OriginalURL), // 来自请求体
+		zap.String("short_url", resp.ShortURL),
+		zap.String("request_id", c.Response().Header().Get(echo.HeaderXRequestID)),
+		zap.String("remote_ip", c.RealIP()),
+	)
+	h.metrics.URLCreateSuccessTotal.Inc()
 	return c.JSON(http.StatusCreated, resp)
 }
 
 func (h *URLHandler) Redirect(c echo.Context) error {
-
 	start := time.Now()
 	shortCode := c.Param("code")
 
 	originalURL, err := h.urlService.GetURL(c.Request().Context(), shortCode)
 	if err != nil {
-		// 记录未找到的日志（可用于监控异常爬虫、测试等）
 		h.logger.Warn("短链接未找到",
 			zap.String("short_code", shortCode),
 			zap.String("remote_ip", c.RealIP()),
 			zap.String("user_agent", c.Request().UserAgent()),
 		)
-		// 直接返回 Echo 的 HTTP 错误（会由中间件统一处理）
 		return echo.NewHTTPError(http.StatusNotFound, "Not found")
 	}
 
-	// 记录跳转指标
-	h.metrics.URLRedirectTotal.Inc()
+	// 🔁 语义日志：记录跳转
+	h.logger.Info("🔁 REDIRECT 短链接跳转",
+		zap.String("short_code", shortCode),
+		zap.String("original_url", originalURL),
+		zap.String("request_id", c.Response().Header().Get(echo.HeaderXRequestID)),
+		zap.String("remote_ip", c.RealIP()),
+	)
 
-	// 记录 HTTP 指标
+	h.metrics.URLRedirectTotal.Inc()
 	duration := time.Since(start).Seconds()
 	h.metrics.HTTPRequestTotal.WithLabelValues("GET", "/:code", "3xx").Inc()
 	h.metrics.HTTPRequestDuration.WithLabelValues("GET", "/:code").Observe(duration)

@@ -5,7 +5,7 @@ import "time"
 // CreateURLRequest 创建短链接的请求参数
 type CreateURLRequest struct {
 	OriginalURL string `json:"original_url" validate:"required,url"`
-	CustomCode  string `json:"custom_code,omitempty" validate:"omitempty,min=4,max=10,alphanum"`
+	CustomCode  string `json:"custom_code,omitempty" validate:"omitempty,min=4,max=10,shortcode_safe,alphanum"`
 	Duration    *int   `json:"duration,omitempty" validate:"omitempty,min=1,max=100"`
 }
 
