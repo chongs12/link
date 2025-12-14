@@ -107,25 +107,58 @@ func isPubliclyRoutableHost(host string) bool {
 
 // isPublicIP 判断是否为公网 IP
 func isPublicIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+
+	ip = ip.To16() // 统一为 16 字节表示（便于处理 IPv4-mapped）
+
+	// 检查 IPv4-mapped IPv6 地址
+	if ip.To4() != nil {
+		// 实际是 IPv4，用 IPv4 逻辑判断
+		return isPublicIPv4(ip.To4())
+	}
+
+	// 纯 IPv6
+	if ip.IsLoopback() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() ||
+		ip.IsUnspecified() {
+		return false
+	}
+
+	privateCIDRs := []string{
+		"fc00::/7",  // Unique Local Addresses
+		"fe80::/10", // Link-local
+		"ff00::/8",  // Multicast (optional, but often blocked)
+		"::/128",    // Unspecified
+		"::1/128",   // Loopback
+	}
+
+	for _, cidr := range privateCIDRs {
+		_, ipNet, _ := net.ParseCIDR(cidr)
+		if ipNet != nil && ipNet.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+func isPublicIPv4(ip net.IP) bool {
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() ||
 		ip.IsUnspecified() {
 		return false
 	}
 
+	// 补充传统私有 CIDR（有些可能未被 IsPrivate 覆盖）
 	privateCIDRs := []string{
 		"0.0.0.0/8",
-		"10.0.0.0/8",
 		"100.64.0.0/10",
-		"172.16.0.0/12",
-		"192.168.0.0/16",
 		"198.18.0.0/15",
-		"224.0.0.0/4",
-		"::1/128",
-		"fc00::/7",
-		"fe80::/10",
+		"224.0.0.0/4", // Multicast
 	}
-
 	for _, cidr := range privateCIDRs {
 		_, ipNet, _ := net.ParseCIDR(cidr)
 		if ipNet != nil && ipNet.Contains(ip) {

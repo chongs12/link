@@ -26,126 +26,19 @@ func (a *Application) Init(filePath string) error {
     a.container = c
     a.server = NewHTTPServer(c)
     a.cleanup = NewCleanupRunner(c.Cfg.App.CleanupInterval, c.URLService)
-    return nil
-    /*
-    // 1. 加载配置
-    cfg, err := config.LoadConfig(filePath)
-    if err != nil {
-        return fmt.Errorf("配置加载错误: %w", err)
+
+    // 使用 RedisBloom 的 Cuckoo Filter 进行短码存在性快速判定
+    // 初始化过滤器：CF.RESERVE shortcodes_cf 0.01 1000000（误判率 1%，容量 100 万）
+    // 若过滤器已存在则忽略错误，保持服务可用
+    {
+        ctx := context.Background()
+        if err := a.container.Redis.Client().Do(ctx, "CF.RESERVE", "shortcodes_cf", 0.01, 1000000).Err(); err != nil {
+            a.container.Logger.Warn("CF.RESERVE 初始化失败或已存在，忽略继续", )
+        } else {
+            a.container.Logger.Info("Cuckoo Filter 初始化成功", )
+        }
     }
-	a.cfg = cfg
-
-	// 2. 初始化日志
-	a.logger = logger.NewLogger(cfg.App.LogPath, zap.InfoLevel)
-
-	// 3. 初始化数据库
-	db, err := database.NewDB(cfg.Database)
-	if err != nil {
-		return err
-	}
-	a.db = db
-
-	// 4. 初始化 Redis 客户端
-	redisClient, err := cache.NewRedisCache(cfg.Redis, cfg.App.CacheTTL)
-	if err != nil {
-		return err
-	}
-	a.redisClient = redisClient
-
-	// if err := a.initBloomFilter(context.Background()); err != nil {
-	// 	return fmt.Errorf("bloom filter 初始化失败: %w", err)
-	// }
-
-	// 5. 初始化短码生成器
-	var shortCodeGen service.ShortCodeGenerator
-	if a.cfg.ShortCode.Type == "snowflake" {
-		shortCodeGen = shortcode.NewSnowflakeShortCode(a.cfg.ShortCode.MachineID)
-		a.logger.Info("使用 Snowflake 短码生成器", zap.Int64("machine_id", a.cfg.ShortCode.MachineID))
-	} else {
-		shortCodeGen = shortcode.NewShortCode(a.cfg.ShortCode.Length)
-		a.logger.Info("使用随机短码生成器", zap.Int("length", a.cfg.ShortCode.Length))
-	}
-	a.shortCodeGenerator = shortCodeGen
-
-	// 🔸 关键修改：不再创建本地 BloomFilter！
-	// 直接传入 redisClient 的底层 client 给 URLService
-	a.urlService = service.NewURLService(
-		db,
-		a.shortCodeGenerator,
-		cfg.App.DefaultDuration,
-		redisClient,
-		cfg.App.BaseURL,
-		redisClient.Client(), // 👈 传入 *redis.Client
-		a.logger,
-	)
-
-	// 6. 初始化处理器和中间件
-	a.metrics = metrics.NewMetrics()
-	customValidator := validator.NewCustomValidator()
-	a.urlHandler = api.NewURLHandler(a.urlService, customValidator, a.logger, a.metrics)
-
-	// 7. 配置 Echo
-	e := echo.New()
-	e.Server.WriteTimeout = cfg.Server.WriteTimeout
-	e.Server.ReadTimeout = cfg.Server.ReadTimeout
-	e.Use(middleware.RequestID())
-
-	rateLimiter := middlewares.NewRateLimiter(
-		a.redisClient.Client(),
-		a.cfg.Other.BaseLimit,
-		a.cfg.Other.BaseWindowSec,
-		a.logger,
-	)
-	strictRateLimiter := middlewares.NewRateLimiter(
-		a.redisClient.Client(),
-		a.cfg.Other.StrictLimit,
-		a.cfg.Other.StrictWindowSec,
-		a.logger,
-	)
-
-	e.Use(rateLimiter.Middleware())
-	// 替换原来的复杂 LogValuesFunc
-    e.Use(middleware.RequestLoggerWithConfig(middleware.RequestLoggerConfig{
-        LogURI:       true,
-        LogStatus:    true,
-        LogLatency:   true,
-        LogMethod:    true,
-        LogRemoteIP:  true,
-        LogRequestID: true,
-        Skipper: func(c echo.Context) bool {
-            if c.Path() == "/metrics" {
-                return true
-            }
-            ua := c.Request().UserAgent()
-            if ua != "" && (ua == "Prometheus" || ua == "Prometheus/" || ua == "curl/" ) {
-                return true
-            }
-            return false
-        },
-        LogValuesFunc: func(c echo.Context, v middleware.RequestLoggerValues) error {
-            // 🟢 纯通用日志：不区分业务，统一 Info 级别
-            a.logger.Info("HTTP 请求",
-                zap.String("request_id", v.RequestID),
-                zap.String("method", v.Method),
-                zap.String("uri", v.URI),
-                zap.Int("status", v.Status),
-                zap.Duration("latency", v.Latency),
-                zap.String("remote_ip", v.RemoteIP),
-            )
-            return nil
-        },
-    }))
-	e.Use(middleware.Recover())
-	e.Use(middleware.CORS())
-
-	// 8. 注册路由
-	e.POST("/api/url", a.urlHandler.CreateURL, strictRateLimiter.Middleware())
-	e.GET("/:code", a.urlHandler.Redirect)
-	e.GET("/metrics", echo.WrapHandler(promhttp.Handler()))
-    a.e = e
-
     return nil
-    */
 }
 
 // Run / startServer / Cleanup / Shutdown 保持不变（无需修改）
